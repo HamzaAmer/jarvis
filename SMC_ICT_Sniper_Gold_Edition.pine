@@ -1,0 +1,407 @@
+// =============================================================================================
+//  SMC/ICT Sniper - Gold Edition
+//  -------------------------------------------------------------------------------------------
+//  مؤشر Multi-Timeframe مبني على مفاهيم Smart Money Concepts / ICT مخصص للذهب (XAUUSD).
+//
+//  فكرة عمل المؤشر:
+//    1) فريم H1  -> تحديد الاتجاه العام (Bias): BULLISH / BEARISH / RANGING
+//    2) فريم 5M  -> كشف الـ Order Blocks (Demand/Supply) و Liquidity Sweeps
+//    3) فريم الشارت الحالي (يفضّل وضعه على شارت 1M) -> كشف Fair Value Gaps وإصدار إشارة الدخول
+//
+//  ملاحظة مهمة عن دقة التوقيت (Non-Repaint):
+//    - كل قيم الفريمات الأعلى (H1, 5M) يتم جلبها عبر request.security بدون lookahead
+//      (القيمة الافتراضية barmerge.lookahead_off) لذلك لا يمكن للمؤشر رؤية بيانات مستقبلية.
+//    - إشارات الدخول (BUY/SELL) لا تُرسم إلا بعد إغلاق الشمعة (barstate.isconfirmed) حتى لا
+//      تتغيّر أو تختفي الإشارة بعد ظهورها (non-repaint على الشموع المغلقة).
+//    - يفضّل تشغيل هذا المؤشر على شارت فريم 1 دقيقة (M1) حتى تكون إشارات الدخول دقيقة،
+//      بينما يقوم المؤشر نفسه بجلب بيانات H1 و 5M تلقائياً بغض النظر عن فريم الشارت.
+// =============================================================================================
+
+//@version=5
+indicator("SMC/ICT Sniper - Gold Edition", overlay = true, max_boxes_count = 500, max_lines_count = 500, max_labels_count = 500)
+
+// =============================================================================================
+// ============================================  INPUTS  =======================================
+// =============================================================================================
+
+// ---------- Timeframes ----------
+grpTF        = "Multi-Timeframe Settings"
+tfH1         = input.timeframe("60", "H1 Bias Timeframe", group = grpTF)
+tfM5         = input.timeframe("5",  "5M Order Blocks / Liquidity Timeframe", group = grpTF)
+tfNote       = input.bool(true, "تنبيه: شغّل المؤشر على شارت 1 دقيقة للحصول على أدق دخول", group = grpTF, tooltip = "لا يؤثر على الحسابات، فقط تذكير للمستخدم")
+
+// ---------- Swing / Bias ----------
+grpSwing     = "Swing / Bias Settings"
+swingLen     = input.int(5, "Swing Detection Length (bars each side)", minval = 2, maxval = 20, group = grpSwing)
+h1RangeBars  = input.int(100, "H1 Lookback for Major High/Low (TP3)", minval = 20, maxval = 500, group = grpSwing)
+
+// ---------- Order Blocks / Volume ----------
+grpOB        = "Order Blocks Settings"
+volMaLen     = input.int(20, "Volume Average Length (5M)", minval = 5, maxval = 100, group = grpOB)
+volThreshold = input.float(1.2, "Volume Ratio Threshold (candle strength)", minval = 1.0, maxval = 5.0, step = 0.1, group = grpOB, tooltip = "الشمعة تعتبر Order Block إذا كان حجمها أكبر من المتوسط بهذه النسبة")
+obMaxAgeBars = input.int(60, "Max Order Block Age (in 5M bars)", minval = 5, maxval = 300, group = grpOB)
+
+// ---------- Liquidity Sweeps ----------
+grpSweep     = "Liquidity Sweep Settings"
+sweepMinPts  = input.float(0.5, "Sweep Min Distance (points)", minval = 0.1, step = 0.1, group = grpSweep)
+sweepMaxPts  = input.float(2.0, "Sweep Max Distance (points)", minval = 0.2, step = 0.1, group = grpSweep)
+sweepMaxAge  = input.int(15, "Sweep Validity (in chart bars)", minval = 1, maxval = 100, group = grpSweep, tooltip = "بعد كم شمعة على الشارت الحالي يعتبر الـ Sweep منتهي الصلاحية")
+
+// ---------- Fair Value Gap ----------
+grpFVG       = "Fair Value Gap Settings"
+fvgMinGap    = input.float(0.0, "FVG Minimum Gap Size (points)", minval = 0.0, step = 0.1, group = grpFVG)
+
+// ---------- Risk Management ----------
+grpRisk      = "Risk Management"
+slBuffer     = input.float(0.5, "SL Buffer (points)", minval = 0.0, step = 0.1, group = grpRisk)
+signalCooldownBars = input.int(10, "Min Bars Between Signals", minval = 1, maxval = 200, group = grpRisk)
+
+// ---------- Colors / Display ----------
+grpColor     = "Colors & Display"
+colBiasBull  = input.color(color.blue,  "H1 Bullish Bias Line", group = grpColor)
+colBiasBear  = input.color(color.red,   "H1 Bearish Bias Line", group = grpColor)
+colDemand    = input.color(color.new(color.green, 75), "Demand Zone (Order Block)", group = grpColor)
+colSupply    = input.color(color.new(color.red,   75), "Supply Zone (Order Block)", group = grpColor)
+colFvgBull   = input.color(color.new(color.blue,  85), "Bullish FVG", group = grpColor)
+colFvgBear   = input.color(color.new(color.red,   85), "Bearish FVG", group = grpColor)
+colBuy       = input.color(color.lime, "BUY Signal", group = grpColor)
+colSell      = input.color(color.red,  "SELL Signal", group = grpColor)
+colTP        = input.color(color.new(color.green, 0), "Take Profit Lines", group = grpColor)
+colSL        = input.color(color.new(color.red,   0), "Stop Loss Line", group = grpColor)
+
+showZones    = input.bool(true, "إظهار Order Blocks", group = grpColor)
+showFVG      = input.bool(true, "إظهار Fair Value Gaps", group = grpColor)
+showBiasLine = input.bool(true, "إظهار خط الـ H1 Bias", group = grpColor)
+showSweeps   = input.bool(true, "إظهار أسهم Liquidity Sweep", group = grpColor)
+
+// =============================================================================================
+// =====================================  FUNCTION 1: getBias()  ===============================
+//  تحسب الاتجاه العام على فريم H1 بالاعتماد على آخر 3 قمم/قيعان (Swing High/Low):
+//    - إذا آخر Swing Low أعلى من السابق  -> BULLISH  (1)
+//    - إذا آخر Swing Low أقل من السابق   -> BEARISH  (-1)
+//    - غير ذلك (لا يوجد بيانات كافية)    -> RANGING  (0)
+//  ترجع أيضاً آخر Swing High/Low لرسم الخطوط، بالإضافة لأعلى/أقل سعر خلال آخر h1RangeBars شمعة H1
+//  (تُستخدم كمستوى TP3 / مقاومة أو دعم عام).
+// =============================================================================================
+f_getBias() =>
+    var float[] swingLows  = array.new_float(0)
+    var float[] swingHighs = array.new_float(0)
+
+    ph = ta.pivothigh(swingLen, swingLen)
+    pl = ta.pivotlow(swingLen, swingLen)
+
+    if not na(pl)
+        array.push(swingLows, pl)
+        if array.size(swingLows) > 3
+            array.shift(swingLows)
+    if not na(ph)
+        array.push(swingHighs, ph)
+        if array.size(swingHighs) > 3
+            array.shift(swingHighs)
+
+    nLows  = array.size(swingLows)
+    nHighs = array.size(swingHighs)
+
+    lastLow  = nLows  > 0 ? array.get(swingLows,  nLows  - 1) : na
+    prevLow  = nLows  > 1 ? array.get(swingLows,  nLows  - 2) : na
+    lastHigh = nHighs > 0 ? array.get(swingHighs, nHighs - 1) : na
+
+    bias = 0
+    if not na(lastLow) and not na(prevLow)
+        bias := lastLow > prevLow ? 1 : lastLow < prevLow ? -1 : 0
+
+    range100High = ta.highest(high, h1RangeBars)
+    range100Low  = ta.lowest(low,  h1RangeBars)
+
+    [bias, lastHigh, lastLow, range100High, range100Low]
+
+[h1Bias, h1SwingHigh, h1SwingLow, h1Range100High, h1Range100Low] =
+     request.security(syminfo.tickerid, tfH1, f_getBias())
+
+// =============================================================================================
+// ====================================  FUNCTION 2: getOrderBlocks()  =========================
+//  تبحث على فريم 5M عن آخر شمعة "قوية" (حجم تداول أعلى من المتوسط بنسبة volThreshold):
+//    - شمعة صعودية قوية  -> Demand Zone  من [close .. high]  (منطقة شراء محتملة)
+//    - شمعة هبوطية قوية  -> Supply Zone  من [low .. close]   (منطقة بيع محتملة)
+//  ترجع أيضاً وقت تشكّل كل منطقة (time) لاستخدامه في رسم المربعات على الشارت.
+// =============================================================================================
+f_getOrderBlocks() =>
+    volAvg   = ta.sma(volume, volMaLen)
+    volRatio = volAvg > 0 ? volume / volAvg : 0.0
+
+    isBullCandle = close > open
+    isBearCandle = close < open
+
+    strongBull = isBullCandle and volRatio >= volThreshold
+    strongBear = isBearCandle and volRatio >= volThreshold
+
+    var float demandTop = na
+    var float demandBot = na
+    var int   demandTime = na
+    var float supplyTop = na
+    var float supplyBot = na
+    var int   supplyTime = na
+
+    if strongBull
+        demandTop  := high
+        demandBot  := close
+        demandTime := time
+    if strongBear
+        supplyTop  := close
+        supplyBot  := low
+        supplyTime := time
+
+    [demandTop, demandBot, demandTime, supplyTop, supplyBot, supplyTime]
+
+[obDemandTop, obDemandBot, obDemandTime, obSupplyTop, obSupplyBot, obSupplyTime] =
+     request.security(syminfo.tickerid, tfM5, f_getOrderBlocks())
+
+// =============================================================================================
+// ===================================  FUNCTION 3: getLiquiditySweeps()  ======================
+//  تتابع آخر Swing High/Low على فريم 5M، وتكشف حالات "اقتناص السيولة":
+//    - BULLISH SWEEP: السعر يتجاوز آخر Swing High بمسافة بين sweepMinPts و sweepMaxPts نقطة
+//    - BEARISH SWEEP: السعر ينزل تحت آخر Swing Low بمسافة بين sweepMinPts و sweepMaxPts نقطة
+//  ترجع أيضاً آخر Swing High/Low على 5M (تُستخدم كمستوى TP1).
+// =============================================================================================
+f_getLiquiditySweeps() =>
+    var float[] sHighs = array.new_float(0)
+    var float[] sLows  = array.new_float(0)
+
+    // نقرأ القيم "السابقة" أولاً (قبل إضافة أي Pivot جديد لهذه الشمعة) حتى نقارن السعر الحالي
+    // بسيولة حقيقية سابقة وليس بقمة/قاع تشكّل للتو على نفس الشمعة
+    nHighsPrev = array.size(sHighs)
+    nLowsPrev  = array.size(sLows)
+    prevSwingHigh = nHighsPrev > 0 ? array.get(sHighs, nHighsPrev - 1) : na
+    prevSwingLow  = nLowsPrev  > 0 ? array.get(sLows,  nLowsPrev  - 1) : na
+
+    sweepBull = not na(prevSwingHigh) and (high - prevSwingHigh) >= sweepMinPts and (high - prevSwingHigh) <= sweepMaxPts
+    sweepBear = not na(prevSwingLow)  and (prevSwingLow - low)   >= sweepMinPts and (prevSwingLow - low)   <= sweepMaxPts
+
+    ph = ta.pivothigh(swingLen, swingLen)
+    pl = ta.pivotlow(swingLen, swingLen)
+
+    if not na(ph)
+        array.push(sHighs, ph)
+        if array.size(sHighs) > 5
+            array.shift(sHighs)
+    if not na(pl)
+        array.push(sLows, pl)
+        if array.size(sLows) > 5
+            array.shift(sLows)
+
+    lastSwingHigh5 = prevSwingHigh
+    lastSwingLow5  = prevSwingLow
+
+    [lastSwingHigh5, lastSwingLow5, sweepBull, sweepBear]
+
+[m5SwingHigh, m5SwingLow, m5SweepBull, m5SweepBear] =
+     request.security(syminfo.tickerid, tfM5, f_getLiquiditySweeps())
+
+// =============================================================================================
+// =======================================  FUNCTION 4: getFVG()  ==============================
+//  تكشف Fair Value Gap على فريم الشارت الحالي (يفضّل M1) باستخدام آخر 3 شموع متتالية:
+//    - Bullish FVG: قاع الشمعة الحالية أعلى من قمة الشمعة قبل شمعتين (فجوة صعودية)
+//    - Bearish FVG: قمة الشمعة الحالية أقل من قاع الشمعة قبل شمعتين (فجوة هبوطية)
+//  لا يتم اعتماد الفجوة إلا بعد إغلاق الشمعة (barstate.isconfirmed) لمنع الـ repaint.
+// =============================================================================================
+f_getFVG() =>
+    bullGapSize = low - high[2]
+    bearGapSize = low[2] - high
+
+    isBullFVG = barstate.isconfirmed and bullGapSize >= fvgMinGap and bullGapSize > 0
+    isBearFVG = barstate.isconfirmed and bearGapSize >= fvgMinGap and bearGapSize > 0
+
+    fvgBullTop = isBullFVG ? low     : na
+    fvgBullBot = isBullFVG ? high[2] : na
+    fvgBearTop = isBearFVG ? low[2]  : na
+    fvgBearBot = isBearFVG ? high    : na
+
+    [isBullFVG, isBearFVG, fvgBullTop, fvgBullBot, fvgBearTop, fvgBearBot]
+
+[fvgIsBull, fvgIsBear, fvgBullTop, fvgBullBot, fvgBearTop, fvgBearBot] = f_getFVG()
+
+// نحتفظ بآخر منطقة FVG فعالة (لم يتم اختراقها بالكامل بعد) لاستخدامها في شروط الدخول
+var float activeBullFvgTop = na
+var float activeBullFvgBot = na
+var float activeBearFvgTop = na
+var float activeBearFvgBot = na
+
+if fvgIsBull
+    activeBullFvgTop := fvgBullTop
+    activeBullFvgBot := fvgBullBot
+if fvgIsBear
+    activeBearFvgTop := fvgBearTop
+    activeBearFvgBot := fvgBearBot
+
+// إلغاء تفعيل الفجوة الصعودية إذا أغلق السعر تحتها بالكامل (تم سدّها)، والعكس للهبوطية
+if not na(activeBullFvgBot) and close < activeBullFvgBot
+    activeBullFvgTop := na
+    activeBullFvgBot := na
+if not na(activeBearFvgTop) and close > activeBearFvgTop
+    activeBearFvgTop := na
+    activeBearFvgBot := na
+
+// =============================================================================================
+// ===============================  عمر الـ Order Block / الـ Sweep  ===========================
+// =============================================================================================
+var int obDemandAge = 999999
+var int obSupplyAge = 999999
+var int sweepBullAge = 999999
+var int sweepBearAge = 999999
+var int prevObDemandTime = na
+var int prevObSupplyTime = na
+
+obDemandAge := (not na(obDemandTime) and (na(prevObDemandTime) or obDemandTime != prevObDemandTime)) ? 0 : obDemandAge + 1
+obSupplyAge := (not na(obSupplyTime) and (na(prevObSupplyTime) or obSupplyTime != prevObSupplyTime)) ? 0 : obSupplyAge + 1
+prevObDemandTime := obDemandTime
+prevObSupplyTime := obSupplyTime
+
+sweepBullAge := m5SweepBull ? 0 : sweepBullAge + 1
+sweepBearAge := m5SweepBear ? 0 : sweepBearAge + 1
+
+demandValid = not na(obDemandTop) and obDemandAge <= obMaxAgeBars
+supplyValid = not na(obSupplyTop) and obSupplyAge <= obMaxAgeBars
+sweepBullRecent = sweepBullAge <= sweepMaxAge
+sweepBearRecent = sweepBearAge <= sweepMaxAge
+
+// =============================================================================================
+// ===================================  FUNCTION 5: generateSignals()  =========================
+//  تجمع كل الشروط (H1 Bias + Order Block + Liquidity Sweep + FVG + إغلاق الشمعة) لإصدار إشارة
+//  دخول Long أو Short، وتحسب SL و TP1/TP2/TP3 تلقائياً.
+// =============================================================================================
+f_generateSignals(_demandValid, _supplyValid, _sweepBullRecent, _sweepBearRecent) =>
+    priceInBullFVG = not na(activeBullFvgBot) and close >= activeBullFvgBot and close <= activeBullFvgTop
+    priceAboveOB    = _demandValid and close > obDemandBot
+
+    priceInBearFVG = not na(activeBearFvgTop) and close <= activeBearFvgTop and close >= activeBearFvgBot
+    priceBelowOB    = _supplyValid and close < obSupplyTop
+
+    lastCandleBullish = close > open
+    lastCandleBearish = close < open
+
+    longOK  = barstate.isconfirmed and h1Bias == 1  and _demandValid and _sweepBullRecent and
+              (priceInBullFVG or priceAboveOB) and lastCandleBullish
+
+    shortOK = barstate.isconfirmed and h1Bias == -1 and _supplyValid and _sweepBearRecent and
+              (priceInBearFVG or priceBelowOB) and lastCandleBearish
+
+    entryLong  = close
+    slLong     = obDemandBot - slBuffer
+    tp1Long    = m5SwingHigh
+    tp2Long    = h1SwingHigh
+    tp3Long    = h1Range100High
+
+    entryShort = close
+    slShort    = obSupplyTop + slBuffer
+    tp1Short   = m5SwingLow
+    tp2Short   = h1SwingLow
+    tp3Short   = h1Range100Low
+
+    [longOK, shortOK, entryLong, slLong, tp1Long, tp2Long, tp3Long, entryShort, slShort, tp1Short, tp2Short, tp3Short]
+
+[longSignalRaw, shortSignalRaw, entryLong, slLong, tp1Long, tp2Long, tp3Long,
+ entryShort, slShort, tp1Short, tp2Short, tp3Short] =
+     f_generateSignals(demandValid, supplyValid, sweepBullRecent, sweepBearRecent)
+
+// منع تكرار الإشارات المتتالية (Cooldown)
+var int lastSignalBar = na
+canSignal = na(lastSignalBar) or (bar_index - lastSignalBar) >= signalCooldownBars
+
+longSignal  = longSignalRaw  and canSignal
+shortSignal = shortSignalRaw and canSignal and not longSignal
+
+if longSignal or shortSignal
+    lastSignalBar := bar_index
+
+// =============================================================================================
+// =========================================  الرسم على الشارت  =================================
+// =============================================================================================
+
+// ---------- 1) خط الـ H1 Bias ----------
+var line biasLine = na
+if showBiasLine
+    if h1Bias == 1 and not na(h1SwingLow)
+        line.delete(biasLine)
+        biasLine := line.new(bar_index[1], h1SwingLow, bar_index, h1SwingLow, extend = extend.right, color = colBiasBull, width = 2)
+    else if h1Bias == -1 and not na(h1SwingHigh)
+        line.delete(biasLine)
+        biasLine := line.new(bar_index[1], h1SwingHigh, bar_index, h1SwingHigh, extend = extend.right, color = colBiasBear, width = 2)
+
+// ---------- 2) مناطق Order Blocks (Demand / Supply) ----------
+var box demandBox = na
+var box supplyBox = na
+
+if showZones
+    // إعادة رسم مربع الـ Demand عند تشكّل منطقة جديدة
+    var int lastDemandTimeDrawn = na
+    if not na(obDemandTime) and (na(lastDemandTimeDrawn) or obDemandTime != lastDemandTimeDrawn)
+        box.delete(demandBox)
+        demandBox := box.new(left = obDemandTime, top = obDemandTop, right = time, bottom = obDemandBot,
+             xloc = xloc.bar_time, bgcolor = colDemand, border_color = color.green, border_width = 1)
+        lastDemandTimeDrawn := obDemandTime
+    else if not na(demandBox)
+        box.set_right(demandBox, time)
+
+    var int lastSupplyTimeDrawn = na
+    if not na(obSupplyTime) and (na(lastSupplyTimeDrawn) or obSupplyTime != lastSupplyTimeDrawn)
+        box.delete(supplyBox)
+        supplyBox := box.new(left = obSupplyTime, top = obSupplyTop, right = time, bottom = obSupplyBot,
+             xloc = xloc.bar_time, bgcolor = colSupply, border_color = color.red, border_width = 1)
+        lastSupplyTimeDrawn := obSupplyTime
+    else if not na(supplyBox)
+        box.set_right(supplyBox, time)
+
+// ---------- 3) مناطق Fair Value Gap ----------
+if showFVG
+    if fvgIsBull
+        box.new(left = bar_index[2], top = fvgBullTop, right = bar_index, bottom = fvgBullBot,
+             bgcolor = colFvgBull, border_color = color.new(color.blue, 60), border_width = 1)
+    if fvgIsBear
+        box.new(left = bar_index[2], top = fvgBearTop, right = bar_index, bottom = fvgBearBot,
+             bgcolor = colFvgBear, border_color = color.new(color.red, 60), border_width = 1)
+
+// ---------- 4) أسهم Liquidity Sweep ----------
+if showSweeps
+    if m5SweepBull
+        label.new(bar_index, low, "↑", style = label.style_label_up, color = color.new(color.green, 100),
+             textcolor = color.green, size = size.small)
+    if m5SweepBear
+        label.new(bar_index, high, "↓", style = label.style_label_down, color = color.new(color.red, 100),
+             textcolor = color.red, size = size.small)
+
+// ---------- 5) إشارات الدخول BUY / SELL + SL/TP ----------
+if longSignal
+    plotshape(true, style = shape.triangleup, location = location.belowbar, color = colBuy, size = size.large, title = "BUY Signal")
+    txt = "BUY SIGNAL\nENTRY: " + str.tostring(entryLong, format.mintick) +
+         "\nSL: "  + str.tostring(slLong,  format.mintick) +
+         "\nTP1: " + str.tostring(tp1Long, format.mintick) +
+         "\nTP2: " + str.tostring(tp2Long, format.mintick) +
+         "\nTP3: " + str.tostring(tp3Long, format.mintick)
+    label.new(bar_index, low, txt, style = label.style_label_up, color = color.new(colBuy, 80),
+         textcolor = colBuy, size = size.normal)
+
+    line.new(bar_index, slLong, bar_index + 20, slLong, color = colSL, style = line.style_dashed, width = 1)
+    line.new(bar_index, tp1Long, bar_index + 20, tp1Long, color = colTP, style = line.style_dashed, width = 1)
+    line.new(bar_index, tp2Long, bar_index + 20, tp2Long, color = colTP, style = line.style_dashed, width = 1)
+    line.new(bar_index, tp3Long, bar_index + 20, tp3Long, color = colTP, style = line.style_dashed, width = 1)
+
+if shortSignal
+    plotshape(true, style = shape.triangledown, location = location.abovebar, color = colSell, size = size.large, title = "SELL Signal")
+    txt = "SELL SIGNAL\nENTRY: " + str.tostring(entryShort, format.mintick) +
+         "\nSL: "  + str.tostring(slShort,  format.mintick) +
+         "\nTP1: " + str.tostring(tp1Short, format.mintick) +
+         "\nTP2: " + str.tostring(tp2Short, format.mintick) +
+         "\nTP3: " + str.tostring(tp3Short, format.mintick)
+    label.new(bar_index, high, txt, style = label.style_label_down, color = color.new(colSell, 80),
+         textcolor = colSell, size = size.normal)
+
+    line.new(bar_index, slShort, bar_index + 20, slShort, color = colSL, style = line.style_dashed, width = 1)
+    line.new(bar_index, tp1Short, bar_index + 20, tp1Short, color = colTP, style = line.style_dashed, width = 1)
+    line.new(bar_index, tp2Short, bar_index + 20, tp2Short, color = colTP, style = line.style_dashed, width = 1)
+    line.new(bar_index, tp3Short, bar_index + 20, tp3Short, color = colTP, style = line.style_dashed, width = 1)
+
+// =============================================================================================
+// ============================================  التنبيهات (Alerts)  ============================
+// =============================================================================================
+alertcondition(longSignal,  title = "SMC/ICT BUY Signal",  message = "BUY {{ticker}} @ {{close}}")
+alertcondition(shortSignal, title = "SMC/ICT SELL Signal", message = "SELL {{ticker}} @ {{close}}")
