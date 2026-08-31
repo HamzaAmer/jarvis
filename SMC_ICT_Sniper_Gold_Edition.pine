@@ -370,8 +370,12 @@ if showSweeps
              textcolor = color.red, size = size.small)
 
 // ---------- 5) إشارات الدخول BUY / SELL + SL/TP ----------
+// ملاحظة: plotshape/plot لا يمكن استدعاؤها إلا من الـ global scope في Pine v5،
+// لذلك يُمرَّر شرط الإشارة (longSignal/shortSignal) كأول باراميتر بدل تغليفها بـ if.
+plotshape(longSignal,  style = shape.triangleup,   location = location.belowbar, color = colBuy,  size = size.large, title = "BUY Signal")
+plotshape(shortSignal, style = shape.triangledown, location = location.abovebar, color = colSell, size = size.large, title = "SELL Signal")
+
 if longSignal
-    plotshape(true, style = shape.triangleup, location = location.belowbar, color = colBuy, size = size.large, title = "BUY Signal")
     txt = "BUY SIGNAL\nENTRY: " + str.tostring(entryLong, format.mintick) +
          "\nSL: "  + str.tostring(slLong,  format.mintick) +
          "\nTP1: " + str.tostring(tp1Long, format.mintick) +
@@ -386,7 +390,6 @@ if longSignal
     line.new(bar_index, tp3Long, bar_index + 20, tp3Long, color = colTP, style = line.style_dashed, width = 1)
 
 if shortSignal
-    plotshape(true, style = shape.triangledown, location = location.abovebar, color = colSell, size = size.large, title = "SELL Signal")
     txt = "SELL SIGNAL\nENTRY: " + str.tostring(entryShort, format.mintick) +
          "\nSL: "  + str.tostring(slShort,  format.mintick) +
          "\nTP1: " + str.tostring(tp1Short, format.mintick) +
